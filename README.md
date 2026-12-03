@@ -2,6 +2,10 @@
 
 ARM generic interrupt controller and timer.
 
+The GIC device-tree compatible property must contain a complete NUL-terminated arm,gic-v3 identifier. A single identifier and a list of identifiers are supported.
+The driver also uses the GICv3 register interface on a GICv4 distributor.
+A controller with the complete qcom,msm8996-gic-v3 compatible skips the GICR_WAKER sleep handshake. Redistributor selection, SGI/PPI setup and the wait for those writes still run.
+
 starts the CPU, GIC and timer on sheng and on the QEMU virt machine.
 
 `armcpu_spi_attach` registers an exclusive source. `armcpu_spi_share` registers

@@ -9,6 +9,14 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 
+// Optional framebuffer diagnostics supplied by the G0345D kernel patches.
+extern "C" void g0345d_cpu_probe (unsigned int, unsigned int) __attribute__ ((weak_import));
+
+static void gicBootProbe (unsigned int phase, unsigned int value)
+{
+  if (g0345d_cpu_probe != nullptr) { g0345d_cpu_probe (phase, value); }
+}
+
 // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
 // not exported to IOKit; the IRQ path calls the real kernel implementation.
 extern "C" void rtclock_intr (unsigned int);
@@ -269,6 +277,7 @@ static uintptr_t gDist = 0, gFrames = 0;
 static uint64_t gFramesSize = 0;
 static IOCPUInterruptController *gController = nullptr;
 static volatile uint32_t gGicShared = 0;
+static bool gSkipRedistWaker = false;
 static uint64_t gRedistStride = 0; // DT redistributor-stride; 0 = infer from GICR_TYPER.VLPIS
 volatile uint32_t armcpu_gic_stride = 0, armcpu_gic_typer_probe[2];
 static bool gSmpWanted = false;
@@ -339,12 +348,27 @@ IOService *ArmCpu::probe (IOService *provider, SInt32 *score)
   return IOCPU::probe (provider, score);
 }
 
+// DT compatible is a list of NUL-terminated identifiers, including when it
+// contains only one identifier. Compare complete entries within the property.
+static bool hasGicCompatible (const char *bytes, size_t length, const char *identifier, size_t identifierLength)
+{
+  if (length == 0 || bytes[length - 1] != '\0') { return false; }
+  while (length != 0) {
+    size_t entryLength = strnlen (bytes, length) + 1;
+    if (entryLength == identifierLength && memcmp (bytes, identifier, entryLength) == 0) { return true; }
+    bytes += entryLength;
+    length -= entryLength;
+  }
+  return false;
+}
+
 bool ArmCpu::mapGic (void)
 {
   IORegistryEntry *soc = IORegistryEntry::fromPath ("/arm-io", gIODTPlane);
   IORegistryEntry *gic = IORegistryEntry::fromPath ("/arm-io/intc", gIODTPlane);
   if ((soc == nullptr) || (gic == nullptr)) {
     if (soc != nullptr) { soc->release (); }
+    gicBootProbe (0x5161, (soc == nullptr ? 1 : 0) | (gic == nullptr ? 2 : 0));
     if (gic != nullptr) { gic->release (); }
     return false;
   }
@@ -353,10 +377,17 @@ bool ArmCpu::mapGic (void)
   OSData *compatible = OSDynamicCast (OSData, gic->getProperty ("compatible"));
   uint64_t bus[3];
   uint64_t regions[4];
+  const char *compatibleBytes = compatible != nullptr ?
+      static_cast<const char *> (compatible->getBytesNoCopy ()) : nullptr;
+  const size_t compatibleLength = compatible != nullptr ? compatible->getLength () : 0;
+  const char gicV3[] = "arm,gic-v3";
+  const char msm8996Gic[] = "qcom,msm8996-gic-v3";
+  bool compatibleValid = compatibleBytes != nullptr && hasGicCompatible (
+      compatibleBytes, compatibleLength, gicV3, sizeof (gicV3));
+  gicBootProbe (compatibleValid ? 0x5163 : 0x5162,
+                compatible != nullptr ? compatible->getLength () : 0xffff);
   bool valid = (ranges != nullptr) && (ranges->getLength () == sizeof (bus)) &&
-               (reg != nullptr) && (reg->getLength () == sizeof (regions)) &&
-               (compatible != nullptr) && (compatible->getLength () == 11) &&
-               (memcmp (compatible->getBytesNoCopy (), "arm,gic-v3", 11) == 0);
+               (reg != nullptr) && (reg->getLength () == sizeof (regions)) && compatibleValid;
   if (valid) {
     memcpy (bus, ranges->getBytesNoCopy (), sizeof (bus));
     memcpy (regions, reg->getBytesNoCopy (), sizeof (regions));
@@ -367,11 +398,14 @@ bool ArmCpu::mapGic (void)
     if (gRedistStride != 0x20000 && gRedistStride != 0x30000 && gRedistStride != 0x40000) { gRedistStride = 0; }
   }
   armcpu_gic_stride = static_cast<uint32_t> (gRedistStride);
+  const bool skipRedistWaker = valid && hasGicCompatible (
+      compatibleBytes, compatibleLength, msm8996Gic, sizeof (msm8996Gic));
   soc->release ();
   gic->release ();
   if (!valid || (regions[1] < 0x10000) || (regions[3] < 0x20000)) {
     return false;
   }
+  gicBootProbe (0x5170, 0);
   for (unsigned index = 0; index < 4; index += 2) {
     if ((regions[index] < bus[0]) || (regions[index] - bus[0] > bus[2]) ||
         (regions[index + 1] > bus[2] - (regions[index] - bus[0])) ||
@@ -379,24 +413,37 @@ bool ArmCpu::mapGic (void)
       return false;
     }
   }
+  gicBootProbe (0x5171, static_cast<unsigned int> ((bus[1] + regions[0] - bus[0]) >> 12));
   OSSharedPtr<IOMemoryDescriptor> distMemory (IOMemoryDescriptor::withPhysicalAddress (
       bus[1] + regions[0] - bus[0], regions[1], kIODirectionInOut), OSNoRetain);
+  gicBootProbe (0x5172, distMemory ? 1 : 0);
   OSSharedPtr<IOMemoryDescriptor> rdMemory (IOMemoryDescriptor::withPhysicalAddress (
       bus[1] + regions[2] - bus[0], regions[3], kIODirectionInOut), OSNoRetain);
+  gicBootProbe (0x5173, (distMemory ? 1 : 0) | (rdMemory ? 2 : 0));
   if (!distMemory || !rdMemory) {
     return false;
   }
   distributor = OSSharedPtr<IOMemoryMap> (distMemory->map (kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
+  gicBootProbe (0x5174, distributor ? 1 : 0);
   redistributors = OSSharedPtr<IOMemoryMap> (rdMemory->map (kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
+  gicBootProbe (0x5175, (distributor ? 1 : 0) | (redistributors ? 2 : 0));
   if (!distributor || !redistributors) {
     return false;
   }
   dist = static_cast<uintptr_t> (distributor->getVirtualAddress ());
-  if (((read32 (dist, 0xffe8) >> 4) & 15) != 3) {
+  gicBootProbe (0x5176, 0);
+  const uint32_t pidr2 = read32 (dist, 0xffe8);
+  gicBootProbe (0x5177, pidr2);
+  // The GICv4 distributor also provides the GICv3 register interface used here.
+  const uint32_t architecture = pidr2 & 0xf0;
+  if (architecture != 0x30 && architecture != 0x40) {
     return false;
   }
   redistBase = static_cast<uintptr_t> (redistributors->getVirtualAddress ());
   redistSize = regions[3];
+  // MSM8996 firmware does not support the GICR_WAKER sleep handshake.
+  // Select the same complete DT identifier as Linux's MSM8996 WAKER quirk.
+  gSkipRedistWaker = skipRedistWaker;
   gDistMap = distributor;
   gRedistMap = redistributors;
   gDist = dist;
@@ -440,8 +487,18 @@ bool ArmCpu::wakeRedistributor (bool local)
     offset += gRedistStride != 0 ? gRedistStride : ((typer & 2) != 0 ? 0x40000 : 0x20000);
   }
   if (redist == 0) { return false; }
-  write32 (redist, 0x14, read32 (redist, 0x14) & ~2U);
-  if (!waitClear (redist, 0x14, 4)) { return false; }
+  const bool traceBoot = local && !secondary;
+  if (traceBoot) { gicBootProbe (0x5180, static_cast<unsigned int> ((redist - redistBase) >> 12)); }
+  if (gSkipRedistWaker) {
+    if (traceBoot) { gicBootProbe (0x5184, static_cast<unsigned int> ((redist - redistBase) >> 12)); }
+  } else {
+    const uint32_t waker = read32 (redist, 0x14);
+    if (traceBoot) { gicBootProbe (0x5181, waker); }
+    write32 (redist, 0x14, waker & ~2U);
+    if (traceBoot) { gicBootProbe (0x5182, waker); }
+    if (!waitClear (redist, 0x14, 4)) { return false; }
+    if (traceBoot) { gicBootProbe (0x5183, 0); }
+  }
   uintptr_t sgi = redist + 0x10000;
   write32 (sgi, 0x180, 0xffffffff);
   write32 (sgi, 0x80, 0xffffffff);
@@ -452,12 +509,18 @@ bool ArmCpu::wakeRedistributor (bool local)
   }
   if (!local) { write32 (sgi, 0x100, kSgiPpiEnable); }
   __asm__ volatile ("dsb sy" ::: "memory");
+  if (traceBoot) { gicBootProbe (0x5185, 0); }
   return waitClear (redist, 0, 8);
 }
 
 bool ArmCpu::prepareGic (void)
 {
-  if (!mapGic () || !initDistributor () || !wakeRedistributor (true)) { return false; }
+  if (!mapGic ()) { return false; }
+  gicBootProbe (0x5164, 0);
+  if (!initDistributor ()) { return false; }
+  gicBootProbe (0x5165, 0);
+  if (!wakeRedistributor (true)) { return false; }
+  gicBootProbe (0x5166, 0);
   gGicShared = 1;
   return true;
 }
@@ -543,6 +606,7 @@ bool ArmCpu::start (IOService *provider)
     uint64_t bootMpidr;
     __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (bootMpidr));
     armcpu_boot_mpidr = static_cast<uint32_t> (bootMpidr);
+    gicBootProbe (0x5160, armcpu_boot_mpidr);
     if ((!skipGic && !prepareGic ()) || !IOCPU::start (provider)) { return false; }
   }
   cpuName = OSSymbol::withCStringNoCopy ("ARM architectural boot CPU");
@@ -565,6 +629,7 @@ bool ArmCpu::start (IOService *provider)
   gRemoteGic = remote != 0;
   armcpu_smp_requested = gSmpWanted ? 1 : 0;
   unsigned cpuCount = static_cast<unsigned> (ml_get_max_cpu_number ()) + 1;
+  gicBootProbe (0x5167, cpuCount);
   controller = new IOCPUInterruptController;
   if ((controller == nullptr) || (controller->initCPUInterruptController (cpuCount, 1) != kIOReturnSuccess)) {
     panic ("ArmCpu: CPU interrupt controller allocation failed");
